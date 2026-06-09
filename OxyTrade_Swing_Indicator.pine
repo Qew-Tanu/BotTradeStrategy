@@ -1,0 +1,309 @@
+//@version=5
+indicator("OxyTrade Swing Indicator", overlay=true, max_labels_count=500, max_lines_count=500)
+
+// ==========================================
+// Inputs / การตั้งค่า
+// ==========================================
+gp_visual = "การแสดงผลจุด Swing"
+show_labels = input.bool(true, "แสดงจุด Swing (Labels)", group=gp_visual)
+sh_color = input.color(color.rgb(76, 175, 80), "สี Swing High", group=gp_visual)
+sl_color = input.color(color.rgb(244, 67, 54), "สี Swing Low", group=gp_visual)
+label_size_input = input.string("Tiny", "ขนาดของจุด Swing", options=["Tiny", "Small", "Normal", "Large"], group=gp_visual)
+offset_mult = input.float(0.15, "ระยะห่างของจุดจากแท่งเทียน (ATR Multiplier)", minval=0.0, step=0.05, group=gp_visual)
+
+gp_zigzag = "เส้นซิกแซก (ZigZag)"
+show_zigzag = input.bool(false, "แสดงเส้นซิกแซก (ZigZag)", group=gp_zigzag)
+zz_color = input.color(color.rgb(33, 150, 243), "สีเส้นซิกแซก", group=gp_zigzag)
+zz_width = input.int(2, "ความหนาเส้นซิกแซก", minval=1, maxval=10, group=gp_zigzag)
+zz_style_input = input.string("Solid", "สไตล์เส้นซิกแซก", options=["Solid", "Dashed", "Dotted"], group=gp_zigzag)
+
+gp_ref = "ระดับราคารอการกวาด (Reference Levels)"
+show_ref_levels = input.bool(false, "แสดงระดับราคารอการกวาด", group=gp_ref)
+ref_high_color = input.color(color.new(color.rgb(76, 175, 80), 50), "สีเส้นแนวต้านรอการกวาด", group=gp_ref)
+ref_low_color = input.color(color.new(color.rgb(244, 67, 54), 50), "สีเส้นแนวรับรอการกวาด", group=gp_ref)
+
+// แปลงสไตล์และขนาดข้อมูลนำเข้า
+label_size = label_size_input == "Tiny" ? size.tiny : label_size_input == "Small" ? size.small : label_size_input == "Normal" ? size.normal : size.large
+zz_style = zz_style_input == "Solid" ? line.style_solid : zz_style_input == "Dashed" ? line.style_dashed : line.style_dotted
+
+// ==========================================
+// ตัวแปรสถานะ (State Variables)
+// ==========================================
+// ค้นหาสวิงแบบสลับกัน (Strict Alternation State Machine)
+// 0 = เริ่มต้น (หาอะไรก่อนก็ได้), 1 = กำลังค้นหา Swing High, -1 = กำลังค้นหา Swing Low
+var int active_search = 0
+
+// สถานะการจับแท่งเทียนพิเศษ (Outside Bar / Special Candle)
+var bool ob_active = false
+var int ob_idx = na
+var float ob_high = na
+var float ob_low = na
+
+// สถานะ Swing High
+var int sh_cand_idx = na
+var float sh_cand_high = na
+var float sh_ref_low = na
+var bool sh_is_inside_checked = false
+var bool sh_need_confirm = false
+var int last_sh_confirmed_bar = na
+
+// สถานะ Swing Low
+var int sl_cand_idx = na
+var float sl_cand_low = na
+var float sl_ref_high = na
+var bool sl_is_inside_checked = false
+var bool sl_need_confirm = false
+var int last_sl_confirmed_bar = na
+
+// สถานะ ZigZag
+var int last_swing_type = na  // 1 = High, -1 = Low
+var int last_swing_idx = na
+var float last_swing_val = na
+var line last_line = na
+
+// เส้นแนวรับแนวต้านอ้างอิง
+var line ref_low_line = na
+var line ref_high_line = na
+
+// ==========================================
+// ขั้นตอนการประมวลผล (Core Logic)
+// ==========================================
+// คำนวณระยะห่างชดเชยด้วย ATR เพื่อให้จุดไม่ลอยและแปะติดไส้เทียนพอดี
+atr = ta.atr(14)
+y_offset = not na(atr) ? atr * offset_mult : (high - low) * offset_mult
+
+if bar_index > 5
+    bool sh_confirmed = false
+    bool sl_confirmed = false
+
+    // --------------------------------------
+    // 1. ตรรกะจัดการแท่งเทียนพิเศษ (Outside Bar)
+    // --------------------------------------
+    if ob_active
+        breaks_low = low < ob_low
+        breaks_high = high > ob_high
+        
+        if breaks_low and breaks_high
+            // แท่งนี้ก็เป็น Outside Bar ซ้อนอีกรอบ -> ขยายช่วงอ้างอิงไปที่แท่งนี้แล้วรอแท่งถัดไป
+            ob_idx := bar_index
+            ob_high := high
+            ob_low := low
+        else if breaks_low
+            // มี Low ต่ำกว่าอย่างเดียว -> ยืนยันเป็น Swing High ที่แท่งเดิม (ob_idx)
+            sh_confirmed := true
+            active_search := -1
+            ob_active := false
+            last_sh_confirmed_bar := ob_idx
+            
+            // คำนวณ ATR Offset สำหรับแท่งประวัติศาสตร์ที่เป็นสวิง
+            ob_atr = atr[bar_index - ob_idx]
+            ob_y_offset = not na(ob_atr) ? ob_atr * offset_mult : (ob_high - ob_low) * offset_mult
+            
+            if show_labels
+                label.new(x=ob_idx, y=ob_high + ob_y_offset, color=sh_color, style=label.style_circle, size=label_size)
+            alert("ยืนยัน Swing High ใหม่ที่ราคา " + str.tostring(ob_high), alert.freq_once_per_bar_close)
+            
+            // เริ่มต้นจับสัญญาณ Swing Low ที่แท่งปัจจุบันทันที
+            sl_cand_idx := bar_index
+            sl_cand_low := low
+            sl_ref_high := high[1]
+            sl_is_inside_checked := false
+            sl_need_confirm := true
+            
+        else if breaks_high
+            // มี High สูงกว่าอย่างเดียว -> ยืนยันเป็น Swing Low ที่แท่งเดิม (ob_idx)
+            sl_confirmed := true
+            active_search := 1
+            ob_active := false
+            last_sl_confirmed_bar := ob_idx
+            
+            // คำนวณ ATR Offset สำหรับแท่งประวัติศาสตร์ที่เป็นสวิง
+            ob_atr = atr[bar_index - ob_idx]
+            ob_y_offset = not na(ob_atr) ? ob_atr * offset_mult : (ob_high - ob_low) * offset_mult
+            
+            if show_labels
+                label.new(x=ob_idx, y=ob_low - ob_y_offset, color=sl_color, style=label.style_circle, size=label_size)
+            alert("ยืนยัน Swing Low ใหม่ที่ราคา " + str.tostring(ob_low), alert.freq_once_per_bar_close)
+            
+            // เริ่มต้นจับสัญญาณ Swing High ที่แท่งปัจจุบันทันที
+            sh_cand_idx := bar_index
+            sh_cand_high := high
+            sh_ref_low := low[1]
+            sh_is_inside_checked := false
+            sh_need_confirm := true
+
+    else
+        // ตรวจสอบว่าแท่งปัจจุบันเป็น Outside Bar หรือไม่
+        if high > high[1] and low < low[1]
+            ob_active := true
+            ob_idx := bar_index
+            ob_high := high
+            ob_low := low
+            
+            // พักการตรวจจับแบบธรรมดาเพื่อรอดูแท่งถัดไปยืนยันสิทธิ์
+            sh_need_confirm := false
+            sl_need_confirm := false
+        else
+            // --------------------------------------
+            // 2. ค้นหาและยืนยัน Swing High (ปกติ)
+            // --------------------------------------
+            if active_search == 0 or active_search == 1
+                // ค้นหาผู้ท้าชิง Swing High
+                if (not sh_need_confirm and high > high[1]) or (sh_need_confirm and high > sh_cand_high)
+                    sh_cand_idx := bar_index
+                    sh_cand_high := high
+                    sh_ref_low := low[1]
+                    sh_is_inside_checked := false
+                    sh_need_confirm := true
+
+                // ตรวจสอบกรณี Inside Bar (แท่ง H+1)
+                if sh_need_confirm and bar_index == sh_cand_idx + 1 and not sh_is_inside_checked
+                    is_inside = (high <= high[1]) and (low >= low[1])
+                    if is_inside
+                        sh_ref_low := low[1]
+                    sh_is_inside_checked := true
+
+                // ยืนยัน Swing High
+                if sh_need_confirm and bar_index >= sh_cand_idx and (na(last_sh_confirmed_bar) or bar_index != last_sh_confirmed_bar)
+                    if low < sh_ref_low
+                        sh_confirmed := true
+                        sh_need_confirm := false
+                        last_sh_confirmed_bar := bar_index
+                        active_search := -1
+                        
+                        // เริ่มค้นหา Swing Low ทันที
+                        sl_cand_idx := bar_index
+                        sl_cand_low := low
+                        sl_ref_high := high[1]
+                        sl_is_inside_checked := false
+                        sl_need_confirm := true
+
+            // --------------------------------------
+            // 3. ค้นหาและยืนยัน Swing Low (ปกติ)
+            // --------------------------------------
+            if active_search == 0 or active_search == -1
+                // ค้นหาผู้ท้าชิง Swing Low
+                if (not sl_need_confirm and low < low[1]) or (sl_need_confirm and low < sl_cand_low)
+                    sl_cand_idx := bar_index
+                    sl_cand_low := low
+                    sl_ref_high := high[1]
+                    sl_is_inside_checked := false
+                    sl_need_confirm := true
+
+                // ตรวจสอบกรณี Inside Bar (แท่ง L+1)
+                if sl_need_confirm and bar_index == sl_cand_idx + 1 and not sl_is_inside_checked
+                    is_inside = (low >= low[1]) and (high <= high[1])
+                    if is_inside
+                        sl_ref_high := high[1]
+                    sl_is_inside_checked := true
+
+                // ยืนยัน Swing Low
+                if sl_need_confirm and bar_index >= sl_cand_idx and (na(last_sl_confirmed_bar) or bar_index != last_sl_confirmed_bar)
+                    if high > sl_ref_high
+                        sl_confirmed := true
+                        sl_need_confirm := false
+                        last_sl_confirmed_bar := bar_index
+                        active_search := 1
+                        
+                        // เริ่มค้นหา Swing High ทันที
+                        sh_cand_idx := bar_index
+                        sh_cand_high := high
+                        sh_ref_low := low[1]
+                        sh_is_inside_checked := false
+                        sh_need_confirm := true
+
+            // --------------------------------------
+            // 4. ตรวจสอบการยืนยันทันทีในแท่งเดียวกันหลังจากการสลับฝั่ง (กรณีเกือบเป็น Special Candle)
+            // --------------------------------------
+            if not sh_confirmed and active_search == 1
+                if sh_need_confirm and bar_index >= sh_cand_idx and (na(last_sh_confirmed_bar) or bar_index != last_sh_confirmed_bar)
+                    if low < sh_ref_low
+                        sh_confirmed := true
+                        sh_need_confirm := false
+                        last_sh_confirmed_bar := bar_index
+                        active_search := -1
+                        
+                        sl_cand_idx := bar_index
+                        sl_cand_low := low
+                        sl_ref_high := high[1]
+                        sl_is_inside_checked := false
+                        sl_need_confirm := true
+
+    // --------------------------------------
+    // 5. จัดการวาดจุด Swing และเส้นซิกแซกเมื่อได้รับการยืนยัน
+    // --------------------------------------
+    if sh_confirmed
+        if show_labels and not ob_active
+            label.new(x=sh_cand_idx, y=sh_cand_high + y_offset, color=sh_color, style=label.style_circle, size=label_size)
+        
+        if show_zigzag
+            if na(last_swing_type)
+                last_swing_type := 1
+                last_swing_idx := sh_cand_idx
+                last_swing_val := sh_cand_high
+            else if last_swing_type == -1
+                last_line := line.new(last_swing_idx, last_swing_val, sh_cand_idx, sh_cand_high, xloc=xloc.bar_index, color=zz_color, width=zz_width, style=zz_style)
+                last_swing_type := 1
+                last_swing_idx := sh_cand_idx
+                last_swing_val := sh_cand_high
+            else if last_swing_type == 1
+                if sh_cand_high > last_swing_val
+                    line.set_x2(last_line, sh_cand_idx)
+                    line.set_y2(last_line, sh_cand_high)
+                    last_swing_idx := sh_cand_idx
+                    last_swing_val := sh_cand_high
+                    
+        alert("ยืนยัน Swing High ใหม่ที่ราคา " + str.tostring(sh_cand_high), alert.freq_once_per_bar_close)
+        
+    if sl_confirmed
+        if show_labels and not ob_active
+            label.new(x=sl_cand_idx, y=sl_cand_low - y_offset, color=sl_color, style=label.style_circle, size=label_size)
+        
+        if show_zigzag
+            if na(last_swing_type)
+                last_swing_type := -1
+                last_swing_idx := sl_cand_idx
+                last_swing_val := sl_cand_low
+            else if last_swing_type == 1
+                last_line := line.new(last_swing_idx, last_swing_val, sl_cand_idx, sl_cand_low, xloc=xloc.bar_index, color=zz_color, width=zz_width, style=zz_style)
+                last_swing_type := -1
+                last_swing_idx := sl_cand_idx
+                last_swing_val := sl_cand_low
+            else if last_swing_type == -1
+                if sl_cand_low < last_swing_val
+                    line.set_x2(last_line, sl_cand_idx)
+                    line.set_y2(last_line, sl_cand_low)
+                    last_swing_idx := sl_cand_idx
+                    last_swing_val := sl_cand_low
+                    
+        alert("ยืนยัน Swing Low ใหม่ที่ราคา " + str.tostring(sl_cand_low), alert.freq_once_per_bar_close)
+
+    // --------------------------------------
+    // 6. การแสดงผลเส้นแนวรับแนวต้านอ้างอิง (Reference Levels Visuals)
+    // --------------------------------------
+    if show_ref_levels
+        if sh_need_confirm
+            if na(ref_low_line)
+                ref_low_line := line.new(sh_cand_idx, sh_ref_low, bar_index, sh_ref_low, xloc=xloc.bar_index, color=ref_low_color, style=line.style_dashed)
+            else
+                line.set_x1(ref_low_line, sh_cand_idx)
+                line.set_y1(ref_low_line, sh_ref_low)
+                line.set_x2(ref_low_line, bar_index)
+                line.set_y2(ref_low_line, sh_ref_low)
+        else
+            if not na(ref_low_line)
+                line.delete(ref_low_line)
+                ref_low_line := na
+
+        if sl_need_confirm
+            if na(ref_high_line)
+                ref_high_line := line.new(sl_cand_idx, sl_ref_high, bar_index, sl_ref_high, xloc=xloc.bar_index, color=ref_high_color, style=line.style_dashed)
+            else
+                line.set_x1(ref_high_line, sl_cand_idx)
+                line.set_y1(ref_high_line, sl_ref_high)
+                line.set_x2(ref_high_line, bar_index)
+                line.set_y2(ref_high_line, sl_ref_high)
+        else
+            if not na(ref_high_line)
+                line.delete(ref_high_line)
+                ref_high_line := na

@@ -1,0 +1,48 @@
+//@version=5
+indicator("SMC Fractal & ZigZag (N=3)", overlay=true, max_lines_count=500)
+
+leftBars = input.int(3, title="ซ้าย (Left Bars)")
+rightBars = input.int(3, title="ขวา (Right Bars)")
+lineColor = input.color(color.new(color.blue, 30), title="สีเส้น ZigZag")
+lineWidth = input.int(2, title="ขนาดเส้น", minval=1, maxval=5)
+
+ph = ta.pivothigh(high, leftBars, rightBars)
+pl = ta.pivotlow(low, leftBars, rightBars)
+
+plotshape(not na(ph), style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, offset=-rightBars, title="Swing High")
+plotshape(not na(pl), style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small, offset=-rightBars, title="Swing Low")
+
+var float lastPivotPrice = na
+var int lastPivotTime = na
+var int lastPivotType = 0 
+var line currentLine = na
+
+if not na(ph)
+    if lastPivotType == -1 or lastPivotType == 0
+        // วาดเส้นจาก Low ไป High (ถ้ามีจุด Low ก่อนหน้าให้วาด)
+        if lastPivotType == -1
+            currentLine := line.new(x1=lastPivotTime, y1=lastPivotPrice, x2=time[rightBars], y2=ph, xloc=xloc.bar_time, color=lineColor, width=lineWidth, style=line.style_solid)
+        lastPivotPrice := ph
+        lastPivotTime := time[rightBars]
+        lastPivotType := 1
+    else if lastPivotType == 1
+        // อัปเดตปลายเส้นเดิม ถ้า High ใหม่สูงกว่า High เดิม
+        if ph > lastPivotPrice
+            line.set_xy2(currentLine, time[rightBars], ph)
+            lastPivotPrice := ph
+            lastPivotTime := time[rightBars]
+
+if not na(pl)
+    if lastPivotType == 1 or lastPivotType == 0
+        // วาดเส้นจาก High ไป Low
+        if lastPivotType == 1
+            currentLine := line.new(x1=lastPivotTime, y1=lastPivotPrice, x2=time[rightBars], y2=pl, xloc=xloc.bar_time, color=lineColor, width=lineWidth, style=line.style_solid)
+        lastPivotPrice := pl
+        lastPivotTime := time[rightBars]
+        lastPivotType := -1
+    else if lastPivotType == -1
+        // อัปเดตปลายเส้นเดิม ถ้า Low ใหม่ต่ำกว่า Low เดิม
+        if pl < lastPivotPrice
+            line.set_xy2(currentLine, time[rightBars], pl)
+            lastPivotPrice := pl
+            lastPivotTime := time[rightBars]

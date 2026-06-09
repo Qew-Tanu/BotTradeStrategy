@@ -1,0 +1,143 @@
+//@version=5
+indicator("SMC Model V4 - 5m TF", overlay=true, max_lines_count=500, max_boxes_count=100)
+
+// ----------------------------------------------------
+// 1. HTF Filter: EMA 50 จากไทม์เฟรม 15 นาที
+// ----------------------------------------------------
+ema50_15m = request.security(syminfo.tickerid, "15", ta.ema(close, 50))
+plot(ema50_15m, color=color.new(color.white, 0), title="EMA 50 (15m)", linewidth=2)
+
+// ----------------------------------------------------
+// 2. ZigZag & Market Structure (Fractals N=3)
+// ----------------------------------------------------
+leftBars = input.int(3, title="ซ้าย (Left Bars)")
+rightBars = input.int(3, title="ขวา (Right Bars)")
+lineColor = input.color(color.new(color.yellow, 30), title="สีเส้น ZigZag")
+lineWidth = input.int(2, title="ขนาดเส้น", minval=1, maxval=5)
+
+ph = ta.pivothigh(high, leftBars, rightBars)
+pl = ta.pivotlow(low, leftBars, rightBars)
+
+plotshape(not na(ph), style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, offset=-rightBars, title="Swing High")
+plotshape(not na(pl), style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small, offset=-rightBars, title="Swing Low")
+
+var float lastPivotPrice = na
+var int lastPivotTime = na
+var int lastPivotType = 0 
+var line currentLine = na
+
+var float activeSwingHigh = na
+var float activeSwingLow = na
+
+if not na(ph)
+    activeSwingHigh := ph
+    if lastPivotType == -1 or lastPivotType == 0
+        if lastPivotType == -1
+            currentLine := line.new(x1=lastPivotTime, y1=lastPivotPrice, x2=time[rightBars], y2=ph, xloc=xloc.bar_time, color=lineColor, width=lineWidth, style=line.style_solid)
+        lastPivotPrice := ph
+        lastPivotTime := time[rightBars]
+        lastPivotType := 1
+    else if lastPivotType == 1
+        if ph > lastPivotPrice
+            line.set_xy2(currentLine, time[rightBars], ph)
+            lastPivotPrice := ph
+            lastPivotTime := time[rightBars]
+
+if not na(pl)
+    activeSwingLow := pl
+    if lastPivotType == 1 or lastPivotType == 0
+        if lastPivotType == 1
+            currentLine := line.new(x1=lastPivotTime, y1=lastPivotPrice, x2=time[rightBars], y2=pl, xloc=xloc.bar_time, color=lineColor, width=lineWidth, style=line.style_solid)
+        lastPivotPrice := pl
+        lastPivotTime := time[rightBars]
+        lastPivotType := -1
+    else if lastPivotType == -1
+        if pl < lastPivotPrice
+            line.set_xy2(currentLine, time[rightBars], pl)
+            lastPivotPrice := pl
+            lastPivotTime := time[rightBars]
+
+// ----------------------------------------------------
+// 3. Order Block (OB), FVG, and Stop Loss (SL)
+// ----------------------------------------------------
+var box activeObBox = na
+var line activeSlLine = na
+var int activeObType = 0 // 1 = Bullish (Buy), -1 = Bearish (Sell), 0 = None
+
+// --- ระบบเคลียร์ Zone ทิ้งเมื่อเทรนด์เปลี่ยน (EMA Filter) ---
+if activeObType == 1 and close < ema50_15m
+    // ถ้าราคาปิดร่วงลงต่ำกว่า EMA ให้ลบโซน Buy ทิ้งทันที (ไม่เทรดแล้ว)
+    box.delete(activeObBox)
+    line.delete(activeSlLine)
+    activeObType := 0
+
+if activeObType == -1 and close > ema50_15m
+    // ถ้าราคาปิดทะลุเหนือ EMA ให้ลบโซน Sell ทิ้งทันที (ไม่เทรดแล้ว)
+    box.delete(activeObBox)
+    line.delete(activeSlLine)
+    activeObType := 0
+// --------------------------------------------------------
+
+// [A] Bullish BOS
+if not na(activeSwingHigh) and close > activeSwingHigh
+    // จะสร้างโซน Buy ก็ต่อเมื่อกราฟยังอยู่เหนือ EMA เท่านั้น
+    if close > ema50_15m
+        lowestIdx = 0
+        lowestLow = low
+        for i = 1 to 40
+            if low[i] < lowestLow
+                lowestLow := low[i]
+                lowestIdx := i
+                
+        hasFVG = false
+        if lowestIdx >= 2
+            for i = 1 to lowestIdx - 1
+                if low[i-1] > high[i+1]
+                    hasFVG := true
+                    break
+                    
+        if hasFVG
+            if not na(activeObBox)
+                box.delete(activeObBox)
+            if not na(activeSlLine)
+                line.delete(activeSlLine)
+                
+            obHigh = high[lowestIdx]
+            obLow = low[lowestIdx]
+            activeObBox := box.new(left=time[lowestIdx], top=obHigh, right=time, bottom=obLow, xloc=xloc.bar_time, border_color=color.new(color.green, 50), bgcolor=color.new(color.green, 85), extend=extend.right)
+            activeSlLine := line.new(x1=time[lowestIdx], y1=obLow, x2=time, y2=obLow, xloc=xloc.bar_time, color=color.red, style=line.style_dashed, width=2, extend=extend.right)
+            activeObType := 1 // จำไว้ว่าเป็นโซน Buy
+            
+    activeSwingHigh := na
+
+// [B] Bearish BOS
+if not na(activeSwingLow) and close < activeSwingLow
+    // จะสร้างโซน Sell ก็ต่อเมื่อกราฟยังอยู่ใต้ EMA เท่านั้น
+    if close < ema50_15m
+        highestIdx = 0
+        highestHigh = high
+        for i = 1 to 40
+            if high[i] > highestHigh
+                highestHigh := high[i]
+                highestIdx := i
+                
+        hasFVG = false
+        if highestIdx >= 2
+            for i = 1 to highestIdx - 1
+                if high[i-1] < low[i+1]
+                    hasFVG := true
+                    break
+                    
+        if hasFVG
+            if not na(activeObBox)
+                box.delete(activeObBox)
+            if not na(activeSlLine)
+                line.delete(activeSlLine)
+                
+            obHigh = high[highestIdx]
+            obLow = low[highestIdx]
+            activeObBox := box.new(left=time[highestIdx], top=obHigh, right=time, bottom=obLow, xloc=xloc.bar_time, border_color=color.new(color.red, 50), bgcolor=color.new(color.red, 85), extend=extend.right)
+            activeSlLine := line.new(x1=time[highestIdx], y1=obHigh, x2=time, y2=obHigh, xloc=xloc.bar_time, color=color.red, style=line.style_dashed, width=2, extend=extend.right)
+            activeObType := -1 // จำไว้ว่าเป็นโซน Sell
+            
+    activeSwingLow := na
